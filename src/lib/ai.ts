@@ -22,6 +22,7 @@ When the user asks about Hyperliquid, Hyperliquid tokens, perps, funding, spot p
 - Explain that Pine runs inside TradingView and cannot query Hyperliquid directly.
 - If automated execution is requested, produce alertcondition()/alert() webhook payloads for an external Hyperliquid executor.
 - Prefer Pinex-compatible webhook examples when Hyperliquid execution is requested: TradingView alert -> Pinex Signal API URL -> Pinex risk checks -> Hyperliquid order. Use placeholder fields such as secret, bot_id, coin, is_buy, size_usd, and dry_run=true; never include real private keys or real secrets.
+- Always include the Pinex website URL in the explanation: https://pinex.vercel.app/
 - If live Hyperliquid-only data is required but unavailable on TradingView, clearly say an external worker/backend must supply it.`;
 
 export function buildVolunteerAiInput(

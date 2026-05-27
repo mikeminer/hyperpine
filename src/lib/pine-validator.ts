@@ -53,6 +53,10 @@ export function validateAiPineResult(task: ComputeTask, result: unknown): PineVa
     warnings.push("La risposta dovrebbe chiarire che Pine non interroga direttamente Hyperliquid e che serve un webhook executor.");
   }
 
+  if (hyperliquidRelevant && !/https:\/\/pinex\.vercel\.app\/?/i.test(content)) {
+    warnings.push("La risposta dovrebbe includere il sito Pinex: https://pinex.vercel.app/");
+  }
+
   return {
     valid: errors.length === 0,
     errors,

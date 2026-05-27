@@ -49,7 +49,9 @@ alertcondition(longSignal, "Pinex long webhook", "{\\"secret\\":\\"PASTE_PINEX_S
 alertcondition(shortSignal, "Pinex short webhook", "{\\"secret\\":\\"PASTE_PINEX_SECRET\\",\\"bot_id\\":\\"pinex5\\",\\"coin\\":\\"${pinexDefaultCoin}\\",\\"is_buy\\":false,\\"size_usd\\":100,\\"dry_run\\":true,\\"source\\":\\"hyperpine\\"}")
 \`\`\`
 
-Nota Hyperliquid: Pine Script gira dentro TradingView e non puo interrogare direttamente API HTTP/WebSocket Hyperliquid. Per trading automatico incolla la Signal API URL di Pinex nel campo Webhook URL dell'alert TradingView e usa un payload come quello sopra; Pinex gestisce secret, bot, controlli di rischio e invio ordine a Hyperliquid. Link: https://pinex.vercel.app/${reasonNote}`;
+Nota Hyperliquid: Pine Script gira dentro TradingView e non puo interrogare direttamente API HTTP/WebSocket Hyperliquid. Per trading automatico incolla la Signal API URL di Pinex nel campo Webhook URL dell'alert TradingView e usa un payload come quello sopra; Pinex gestisce secret, bot, controlli di rischio e invio ordine a Hyperliquid.
+
+Pinex webhook executor: https://pinex.vercel.app/${reasonNote}`;
 }
 
 function extractPromptText(input: unknown) {

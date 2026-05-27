@@ -4,7 +4,7 @@ import { promises as fs } from "fs";
 import path from "path";
 import { extractCreditCost, extractVolunteerAiContent } from "./ai";
 import { buildFallbackPineResponse } from "./pine-fallback";
-import { formatValidationFailure, validateAiPineResult } from "./pine-validator";
+import { validateAiPineResult } from "./pine-validator";
 
 export type UserAccount = {
   id: string;
@@ -43,6 +43,12 @@ export type ComputeTask = {
   rewardCredits: number;
   createdAt: string;
   updatedAt: string;
+};
+
+type TaskCompletionOutcome = {
+  failed: boolean;
+  result: unknown;
+  rewardWorker: boolean;
 };
 
 type DbShape = {
@@ -522,12 +528,12 @@ export async function completeTask(workerId: string, taskId: string, result: unk
       throw new Error("Task non in esecuzione per questo worker.");
     }
 
-    const normalizedFailed = shouldFailTask(currentTask, result, failed);
+    const outcome = buildTaskCompletionOutcome(currentTask, result, failed);
 
     const rows = await sql`
       UPDATE compute_tasks
-      SET status = ${normalizedFailed ? "failed" : "completed"},
-          result = ${JSON.stringify(result)},
+      SET status = ${outcome.failed ? "failed" : "completed"},
+          result = ${JSON.stringify(outcome.result)},
           updated_at = NOW()
       WHERE id = ${taskId} AND leased_by = ${workerId} AND status = 'running'
       RETURNING *
@@ -536,7 +542,7 @@ export async function completeTask(workerId: string, taskId: string, result: unk
       throw new Error("Task gia completato o non piu assegnato al worker.");
     }
     const task = mapTask(rows[0] as Record<string, unknown>);
-    await applyTaskCompletionSideEffects(task, result, normalizedFailed);
+    await applyTaskCompletionSideEffects(task, outcome.result, outcome.failed, outcome.rewardWorker);
     return task;
   }
 
@@ -546,23 +552,52 @@ export async function completeTask(workerId: string, taskId: string, result: unk
   if (task.status === "completed" || task.status === "failed") return task;
   if (task.status !== "running") throw new Error("Task non in esecuzione per questo worker.");
 
-  const normalizedFailed = shouldFailTask(task, result, failed);
-  task.status = normalizedFailed ? "failed" : "completed";
-  task.result = result;
+  const outcome = buildTaskCompletionOutcome(task, result, failed);
+  task.status = outcome.failed ? "failed" : "completed";
+  task.result = outcome.result;
   task.updatedAt = now();
   await writeLocal(db);
-  await applyTaskCompletionSideEffects(task, result, normalizedFailed);
+  await applyTaskCompletionSideEffects(task, outcome.result, outcome.failed, outcome.rewardWorker);
   return task;
 }
 
-function shouldFailTask(task: ComputeTask, result: unknown, failed: boolean) {
-  if (failed) return true;
-  if (task.type !== "ai_pinescript_generation") return false;
-  return !validateAiPineResult(task, result).valid;
+function buildTaskCompletionOutcome(task: ComputeTask, result: unknown, failed: boolean): TaskCompletionOutcome {
+  if (task.type === "ai_pinescript_generation") {
+    const validation = validateAiPineResult(task, result);
+    if (!failed && validation.valid) {
+      return { failed: false, result, rewardWorker: true };
+    }
+
+    const reason = failed
+      ? "il worker AI ha segnalato un errore; ho pubblicato un template Pine v6 sicuro invece di mostrare l'errore grezzo."
+      : "il worker AI non ha prodotto un blocco Pine Script valido con //@version; ho pubblicato un template Pine v6 sicuro invece dell'errore grezzo.";
+
+    return {
+      failed: false,
+      result: {
+        content: buildFallbackPineResponse(task.input, reason),
+        provider: "server-fallback",
+        model: "validated-pinescript-pinex-template",
+        fallbackReason: failed ? "worker_failed" : "worker_invalid_pine",
+        validationErrors: validation.errors,
+        validationWarnings: validation.warnings,
+        generatedAt: now()
+      },
+      rewardWorker: false
+    };
+  }
+
+  if (failed) return { failed: true, result, rewardWorker: false };
+  return { failed: false, result, rewardWorker: true };
 }
 
-async function applyTaskCompletionSideEffects(task: ComputeTask, result: unknown, failed: boolean) {
-  if (!failed && task.workerUserId) {
+async function applyTaskCompletionSideEffects(
+  task: ComputeTask,
+  result: unknown,
+  failed: boolean,
+  rewardWorker: boolean
+) {
+  if (!failed && rewardWorker && task.workerUserId) {
     const reason = task.type === "ai_pinescript_generation" ? "ai_inference_compute" : "qiskit_compute";
     await addCredits(task.workerUserId, task.rewardCredits, reason, task.id);
   }
@@ -570,11 +605,12 @@ async function applyTaskCompletionSideEffects(task: ComputeTask, result: unknown
   if (task.type !== "ai_pinescript_generation") return;
 
   if (!failed) {
-    const validation = validateAiPineResult(task, result);
+    const assistantContent = ensurePinexUrlNote(extractVolunteerAiContent(result));
+    const validation = validateAiPineResult(task, { content: assistantContent });
     const warnings = validation.warnings.length
       ? `\n\nValidazione Pine/Hyperliquid: OK\nAvvisi:\n${validation.warnings.map((warning) => `- ${warning}`).join("\n")}`
       : "";
-    await addMessage(task.userId, "assistant", `${extractVolunteerAiContent(result)}${warnings}`);
+    await addMessage(task.userId, "assistant", `${assistantContent}${warnings}`);
     return;
   }
 
@@ -583,12 +619,19 @@ async function applyTaskCompletionSideEffects(task: ComputeTask, result: unknown
     await addCredits(task.userId, refund, "ai_generation_refund", task.id);
   }
 
-  const validation = validateAiPineResult(task, result);
-  const failure = formatValidationFailure(validation);
-  const fallback = buildFallbackPineResponse(
-    task.input,
-    "il worker AI non ha prodotto una risposta Pine valida; ho pubblicato un template sicuro invece dell'errore grezzo."
+  await addMessage(
+    task.userId,
+    "assistant",
+    buildFallbackPineResponse(
+      task.input,
+      "il worker AI ha fallito il task; ho pubblicato un template Pine v6 sicuro invece dell'errore grezzo."
+    )
   );
+}
 
-  await addMessage(task.userId, "assistant", `${fallback}\n\n---\n\nDettaglio validazione worker:\n${failure}`);
+function ensurePinexUrlNote(content: string) {
+  if (/https:\/\/pinex\.vercel\.app\/?/i.test(content)) return content;
+  if (!/hyperliquid|pinex|webhook|tradingview alert|alertcondition|alert\s*\(/i.test(content)) return content;
+
+  return `${content}\n\nPinex webhook executor: https://pinex.vercel.app/`;
 }
