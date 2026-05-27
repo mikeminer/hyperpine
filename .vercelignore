@@ -1,0 +1,13 @@
+dist
+data
+node_modules
+.next
+.git
+.env
+.env*.local
+*.log
+coverage
+__pycache__
+.venv
+venv
+tsconfig.tsbuildinfo
