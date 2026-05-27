@@ -53,6 +53,13 @@ type leaseResponse struct {
 	Task *task `json:"task"`
 }
 
+const pineOutputContract = "Mandatory Pine Script output contract:\n" +
+	"- Return a fenced ```pinescript code block for every coding answer.\n" +
+	"- The first non-empty line in the code block must be //@version=6.\n" +
+	"- The code must declare strategy() or indicator().\n" +
+	"- For Hyperliquid execution, include TradingView alertcondition()/alert() webhook payloads and the Pinex URL: https://pinex.vercel.app/\n" +
+	"- If the model is unsure, it must still return a safe Pine v6 template instead of prose only."
+
 func main() {
 	cfg := loadConfig()
 	client := &http.Client{Timeout: 120 * time.Second}
@@ -233,6 +240,10 @@ func runLocalAI(cfg config, t *task) (map[string]any, error) {
 		return fallbackAI(t, cfg.LocalAIProvider, err.Error()), nil
 	}
 
+	if err == nil && !hasValidPineBlock(str(result["content"], "")) {
+		return fallbackAI(t, cfg.LocalAIProvider, "il modello locale ha risposto senza un blocco Pine Script valido con //@version=6"), nil
+	}
+
 	return result, err
 }
 
@@ -401,6 +412,10 @@ func localAIMessages(input map[string]any) []map[string]string {
 			"role":    "system",
 			"content": "Hyperliquid and TradingView context:\n" + str(input["hyperliquidContext"], "No Hyperliquid context."),
 		},
+		{
+			"role":    "system",
+			"content": pineOutputContract,
+		},
 	}
 
 	rawMessages, ok := input["messages"].([]any)
@@ -485,7 +500,8 @@ func demoAI(t *task) map[string]any {
 
 func fallbackAI(t *task, provider string, reason string) map[string]any {
 	lastUser := lastUserPrompt(t)
-	content := fmt.Sprintf("Risposta fallback generata dal worker HyperPine per:\n\n> %s\n\n```pinescript\n//@version=6\nstrategy(\"HyperPine EMA RSI Risk Strategy\", overlay=true, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.05, pyramiding=0)\n\nfastLength = input.int(9, \"Fast EMA\", minval=1)\nslowLength = input.int(26, \"Slow EMA\", minval=2)\nrsiLength = input.int(14, \"RSI Length\", minval=2)\nrsiLongMin = input.float(52.0, \"RSI min long\", minval=0, maxval=100, step=0.5)\nrsiShortMax = input.float(48.0, \"RSI max short\", minval=0, maxval=100, step=0.5)\natrLength = input.int(14, \"ATR Length\", minval=1)\nstopAtrMult = input.float(2.0, \"Stop ATR mult\", minval=0.1, step=0.1)\ntakeProfitR = input.float(1.8, \"Take profit R\", minval=0.2, step=0.1)\n\nfastEma = ta.ema(close, fastLength)\nslowEma = ta.ema(close, slowLength)\nrsiValue = ta.rsi(close, rsiLength)\natrValue = ta.atr(atrLength)\n\nlongSignal = ta.crossover(fastEma, slowEma) and rsiValue >= rsiLongMin\nshortSignal = ta.crossunder(fastEma, slowEma) and rsiValue <= rsiShortMax\n\nlongStop = close - atrValue * stopAtrMult\nlongTarget = close + atrValue * stopAtrMult * takeProfitR\nshortStop = close + atrValue * stopAtrMult\nshortTarget = close - atrValue * stopAtrMult * takeProfitR\n\nif longSignal\n    strategy.entry(\"L\", strategy.long)\n    strategy.exit(\"L exit\", \"L\", stop=longStop, limit=longTarget)\n\nif shortSignal\n    strategy.entry(\"S\", strategy.short)\n    strategy.exit(\"S exit\", \"S\", stop=shortStop, limit=shortTarget)\n\nplot(fastEma, \"Fast EMA\", color=color.teal, linewidth=2)\nplot(slowEma, \"Slow EMA\", color=color.orange, linewidth=2)\nplotshape(longSignal, \"Long\", shape.triangleup, location.belowbar, color=color.teal, size=size.tiny)\nplotshape(shortSignal, \"Short\", shape.triangledown, location.abovebar, color=color.orange, size=size.tiny)\nalertcondition(longSignal, \"HyperPine long webhook\", \"{\\\"side\\\":\\\"buy\\\",\\\"symbol\\\":\\\"{{ticker}}\\\",\\\"price\\\":\\\"{{close}}\\\",\\\"time\\\":\\\"{{time}}\\\"}\")\nalertcondition(shortSignal, \"HyperPine short webhook\", \"{\\\"side\\\":\\\"sell\\\",\\\"symbol\\\":\\\"{{ticker}}\\\",\\\"price\\\":\\\"{{close}}\\\",\\\"time\\\":\\\"{{time}}\\\"}\")\n```\n\nNota Hyperliquid: Pine Script gira dentro TradingView e non puo interrogare direttamente API HTTP/WebSocket Hyperliquid. Per trading automatico usa gli alert TradingView verso un executor esterno come Pinex (https://pinex.vercel.app/).\n\nFallback attivato: il modello locale %s non ha risposto in tempo o non era disponibile. Per ridurre i fallback puoi aumentare LOCAL_AI_TIMEOUT_SECONDS nella GUI del worker.", lastUser, provider)
+	coin := inferCoin(lastUser)
+	content := fmt.Sprintf("Risposta fallback generata dal worker HyperPine per:\n\n> %s\n\n```pinescript\n//@version=6\nstrategy(\"HyperPine EMA RSI Pinex Strategy\", overlay=true, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.05, pyramiding=0)\n\nfastLength = input.int(9, \"Fast EMA\", minval=1)\nslowLength = input.int(26, \"Slow EMA\", minval=2)\nrsiLength = input.int(14, \"RSI Length\", minval=2)\nrsiLongMin = input.float(52.0, \"RSI min long\", minval=0, maxval=100, step=0.5)\nrsiShortMax = input.float(48.0, \"RSI max short\", minval=0, maxval=100, step=0.5)\natrLength = input.int(14, \"ATR Length\", minval=1)\nstopAtrMult = input.float(2.0, \"Stop ATR mult\", minval=0.1, step=0.1)\ntakeProfitR = input.float(1.8, \"Take profit R\", minval=0.2, step=0.1)\n\nfastEma = ta.ema(close, fastLength)\nslowEma = ta.ema(close, slowLength)\nrsiValue = ta.rsi(close, rsiLength)\natrValue = ta.atr(atrLength)\n\nlongSignal = ta.crossover(fastEma, slowEma) and rsiValue >= rsiLongMin\nshortSignal = ta.crossunder(fastEma, slowEma) and rsiValue <= rsiShortMax\n\nlongStop = close - atrValue * stopAtrMult\nlongTarget = close + atrValue * stopAtrMult * takeProfitR\nshortStop = close + atrValue * stopAtrMult\nshortTarget = close - atrValue * stopAtrMult * takeProfitR\n\nif longSignal\n    strategy.entry(\"L\", strategy.long)\n    strategy.exit(\"L exit\", \"L\", stop=longStop, limit=longTarget)\n\nif shortSignal\n    strategy.entry(\"S\", strategy.short)\n    strategy.exit(\"S exit\", \"S\", stop=shortStop, limit=shortTarget)\n\nplot(fastEma, \"Fast EMA\", color=color.teal, linewidth=2)\nplot(slowEma, \"Slow EMA\", color=color.orange, linewidth=2)\nplotshape(longSignal, \"Long\", shape.triangleup, location.belowbar, color=color.teal, size=size.tiny)\nplotshape(shortSignal, \"Short\", shape.triangledown, location.abovebar, color=color.orange, size=size.tiny)\nalertcondition(longSignal, \"Pinex long webhook\", \"{\\\"secret\\\":\\\"PASTE_PINEX_SECRET\\\",\\\"bot_id\\\":\\\"pinex5\\\",\\\"coin\\\":\\\"%s\\\",\\\"is_buy\\\":true,\\\"size_usd\\\":100,\\\"dry_run\\\":true,\\\"source\\\":\\\"hyperpine\\\"}\")\nalertcondition(shortSignal, \"Pinex short webhook\", \"{\\\"secret\\\":\\\"PASTE_PINEX_SECRET\\\",\\\"bot_id\\\":\\\"pinex5\\\",\\\"coin\\\":\\\"%s\\\",\\\"is_buy\\\":false,\\\"size_usd\\\":100,\\\"dry_run\\\":true,\\\"source\\\":\\\"hyperpine\\\"}\")\n```\n\nNota Hyperliquid: Pine Script gira dentro TradingView e non puo interrogare direttamente API HTTP/WebSocket Hyperliquid. Per trading automatico incolla la Signal API URL di Pinex nel campo Webhook URL dell'alert TradingView.\n\nPinex webhook executor: https://pinex.vercel.app/\n\nFallback attivato: %s", lastUser, coin, coin, reason)
 
 	return map[string]any{
 		"content":        content,
@@ -494,6 +510,37 @@ func fallbackAI(t *task, provider string, reason string) map[string]any {
 		"fallbackReason": reason,
 		"generatedAt":    time.Now().UTC().Format(time.RFC3339),
 	}
+}
+
+func hasValidPineBlock(content string) bool {
+	return strings.Contains(content, "```") &&
+		strings.Contains(content, "//@version=6") &&
+		(strings.Contains(content, "strategy(") || strings.Contains(content, "indicator("))
+}
+
+func inferCoin(prompt string) string {
+	ignored := map[string]bool{
+		"EMA": true, "RSI": true, "ATR": true, "USD": true, "USDT": true,
+		"API": true, "HTTP": true, "JSON": true, "PINE": true, "AI": true,
+	}
+	for _, field := range strings.Fields(prompt) {
+		token := strings.Trim(field, ".,:;!?()[]{}\"'`")
+		token = strings.TrimSuffix(strings.TrimSuffix(token, "USDT"), "USD")
+		if len(token) < 3 || len(token) > 12 || ignored[token] {
+			continue
+		}
+		ok := true
+		for _, char := range token {
+			if (char < 'A' || char > 'Z') && (char < '0' || char > '9') {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return token
+		}
+	}
+	return "HYPE"
 }
 
 func lastUserPrompt(t *task) string {

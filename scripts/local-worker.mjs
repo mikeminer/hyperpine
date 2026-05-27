@@ -8,6 +8,12 @@ const workerUserId = process.env.WORKER_USER_ID || "local-contributor";
 const workerId = process.env.WORKER_ID || `worker_${randomUUID().slice(0, 12)}`;
 const pollMs = Number(process.env.WORKER_POLL_MS || 5000);
 const localAiTimeoutMs = Math.max(30, Number(process.env.LOCAL_AI_TIMEOUT_SECONDS || 600)) * 1000;
+const pineOutputContract = `Mandatory Pine Script output contract:
+- Return a fenced \`\`\`pinescript code block for every coding answer.
+- The first non-empty line in the code block must be //@version=6.
+- The code must declare strategy() or indicator().
+- For Hyperliquid execution, include TradingView alertcondition()/alert() webhook payloads and the Pinex URL: https://pinex.vercel.app/
+- If the model is unsure, it must still return a safe Pine v6 template instead of prose only.`;
 
 function wait(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -81,6 +87,10 @@ function localAiMessages(input) {
       role: "system",
       content: `Hyperliquid and TradingView context:\n${input?.hyperliquidContext || "No Hyperliquid context."}`
     },
+    {
+      role: "system",
+      content: pineOutputContract
+    },
     ...messages.map((message) => ({
       role: message.role === "assistant" ? "assistant" : "user",
       content: String(message.content || "")
@@ -93,21 +103,38 @@ async function runLocalAi(task) {
   const fallbackOnError = process.env.LOCAL_AI_FALLBACK_ON_ERROR !== "0";
 
   try {
+    let result;
     if (provider === "demo") {
-      return runDemoAi(task);
+      result = runDemoAi(task);
+    } else if (provider === "openai-compatible" || provider === "lmstudio") {
+      result = await runOpenAiCompatibleLocal(task);
+    } else {
+      result = await runOllama(task);
     }
 
-    if (provider === "openai-compatible" || provider === "lmstudio") {
-      return runOpenAiCompatibleLocal(task);
-    }
-
-    return runOllama(task);
+    return ensurePineResult(task, result, provider);
   } catch (error) {
     if (!fallbackOnError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     console.log(`AI provider error, using Pine fallback: ${reason}`);
     return runFallbackAi(task, provider, reason);
   }
+}
+
+function ensurePineResult(task, result, provider) {
+  const content = String(result?.content || "").trim();
+  if (hasValidPineBlock(content)) return result;
+
+  return runFallbackAi(
+    task,
+    provider,
+    "il modello locale ha risposto senza un blocco Pine Script valido con //@version=6."
+  );
+}
+
+function hasValidPineBlock(content) {
+  const fenced = content.match(/```(?:pinescript|pine)?\s*([\s\S]*?)```/i)?.[1] || "";
+  return /\/\/@version=6\b/.test(fenced) && /\b(strategy|indicator)\s*\(/.test(fenced);
 }
 
 async function runOllama(task) {
@@ -221,13 +248,19 @@ function runDemoAi(task) {
 function runFallbackAi(task, provider, reason) {
   const messages = Array.isArray(task.input?.messages) ? task.input.messages : [];
   const lastUser = [...messages].reverse().find((message) => message.role === "user")?.content || "strategia Pine Script";
+  const coin = inferCoin(lastUser);
   return {
-    content: `Risposta fallback generata dal worker HyperPine per:\n\n> ${lastUser}\n\n\`\`\`pinescript\n//@version=6\nstrategy(\"HyperPine EMA RSI Risk Strategy\", overlay=true, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.05, pyramiding=0)\n\nfastLength = input.int(9, \"Fast EMA\", minval=1)\nslowLength = input.int(26, \"Slow EMA\", minval=2)\nrsiLength = input.int(14, \"RSI Length\", minval=2)\nrsiLongMin = input.float(52.0, \"RSI min long\", minval=0, maxval=100, step=0.5)\nrsiShortMax = input.float(48.0, \"RSI max short\", minval=0, maxval=100, step=0.5)\natrLength = input.int(14, \"ATR Length\", minval=1)\nstopAtrMult = input.float(2.0, \"Stop ATR mult\", minval=0.1, step=0.1)\ntakeProfitR = input.float(1.8, \"Take profit R\", minval=0.2, step=0.1)\n\nfastEma = ta.ema(close, fastLength)\nslowEma = ta.ema(close, slowLength)\nrsiValue = ta.rsi(close, rsiLength)\natrValue = ta.atr(atrLength)\n\nlongSignal = ta.crossover(fastEma, slowEma) and rsiValue >= rsiLongMin\nshortSignal = ta.crossunder(fastEma, slowEma) and rsiValue <= rsiShortMax\n\nlongStop = close - atrValue * stopAtrMult\nlongTarget = close + atrValue * stopAtrMult * takeProfitR\nshortStop = close + atrValue * stopAtrMult\nshortTarget = close - atrValue * stopAtrMult * takeProfitR\n\nif longSignal\n    strategy.entry(\"L\", strategy.long)\n    strategy.exit(\"L exit\", \"L\", stop=longStop, limit=longTarget)\n\nif shortSignal\n    strategy.entry(\"S\", strategy.short)\n    strategy.exit(\"S exit\", \"S\", stop=shortStop, limit=shortTarget)\n\nplot(fastEma, \"Fast EMA\", color=color.teal, linewidth=2)\nplot(slowEma, \"Slow EMA\", color=color.orange, linewidth=2)\nplotshape(longSignal, \"Long\", shape.triangleup, location.belowbar, color=color.teal, size=size.tiny)\nplotshape(shortSignal, \"Short\", shape.triangledown, location.abovebar, color=color.orange, size=size.tiny)\nalertcondition(longSignal, \"HyperPine long webhook\", \"{\\\"side\\\":\\\"buy\\\",\\\"symbol\\\":\\\"{{ticker}}\\\",\\\"price\\\":\\\"{{close}}\\\",\\\"time\\\":\\\"{{time}}\\\"}\")\nalertcondition(shortSignal, \"HyperPine short webhook\", \"{\\\"side\\\":\\\"sell\\\",\\\"symbol\\\":\\\"{{ticker}}\\\",\\\"price\\\":\\\"{{close}}\\\",\\\"time\\\":\\\"{{time}}\\\"}\")\n\`\`\`\n\nNota Hyperliquid: Pine Script gira dentro TradingView e non puo interrogare direttamente API HTTP/WebSocket Hyperliquid. Per trading automatico usa gli alert TradingView verso un executor esterno.\n\nFallback attivato: il modello locale ${provider} non ha risposto in tempo o non era disponibile. Per ridurre i fallback puoi aumentare LOCAL_AI_TIMEOUT_SECONDS nella GUI del worker.`,
+    content: `Risposta fallback generata dal worker HyperPine per:\n\n> ${lastUser}\n\n\`\`\`pinescript\n//@version=6\nstrategy(\"HyperPine EMA RSI Pinex Strategy\", overlay=true, initial_capital=10000, commission_type=strategy.commission.percent, commission_value=0.05, pyramiding=0)\n\nfastLength = input.int(9, \"Fast EMA\", minval=1)\nslowLength = input.int(26, \"Slow EMA\", minval=2)\nrsiLength = input.int(14, \"RSI Length\", minval=2)\nrsiLongMin = input.float(52.0, \"RSI min long\", minval=0, maxval=100, step=0.5)\nrsiShortMax = input.float(48.0, \"RSI max short\", minval=0, maxval=100, step=0.5)\natrLength = input.int(14, \"ATR Length\", minval=1)\nstopAtrMult = input.float(2.0, \"Stop ATR mult\", minval=0.1, step=0.1)\ntakeProfitR = input.float(1.8, \"Take profit R\", minval=0.2, step=0.1)\n\nfastEma = ta.ema(close, fastLength)\nslowEma = ta.ema(close, slowLength)\nrsiValue = ta.rsi(close, rsiLength)\natrValue = ta.atr(atrLength)\n\nlongSignal = ta.crossover(fastEma, slowEma) and rsiValue >= rsiLongMin\nshortSignal = ta.crossunder(fastEma, slowEma) and rsiValue <= rsiShortMax\n\nlongStop = close - atrValue * stopAtrMult\nlongTarget = close + atrValue * stopAtrMult * takeProfitR\nshortStop = close + atrValue * stopAtrMult\nshortTarget = close - atrValue * stopAtrMult * takeProfitR\n\nif longSignal\n    strategy.entry(\"L\", strategy.long)\n    strategy.exit(\"L exit\", \"L\", stop=longStop, limit=longTarget)\n\nif shortSignal\n    strategy.entry(\"S\", strategy.short)\n    strategy.exit(\"S exit\", \"S\", stop=shortStop, limit=shortTarget)\n\nplot(fastEma, \"Fast EMA\", color=color.teal, linewidth=2)\nplot(slowEma, \"Slow EMA\", color=color.orange, linewidth=2)\nplotshape(longSignal, \"Long\", shape.triangleup, location.belowbar, color=color.teal, size=size.tiny)\nplotshape(shortSignal, \"Short\", shape.triangledown, location.abovebar, color=color.orange, size=size.tiny)\nalertcondition(longSignal, \"Pinex long webhook\", \"{\\\"secret\\\":\\\"PASTE_PINEX_SECRET\\\",\\\"bot_id\\\":\\\"pinex5\\\",\\\"coin\\\":\\\"${coin}\\\",\\\"is_buy\\\":true,\\\"size_usd\\\":100,\\\"dry_run\\\":true,\\\"source\\\":\\\"hyperpine\\\"}\")\nalertcondition(shortSignal, \"Pinex short webhook\", \"{\\\"secret\\\":\\\"PASTE_PINEX_SECRET\\\",\\\"bot_id\\\":\\\"pinex5\\\",\\\"coin\\\":\\\"${coin}\\\",\\\"is_buy\\\":false,\\\"size_usd\\\":100,\\\"dry_run\\\":true,\\\"source\\\":\\\"hyperpine\\\"}\")\n\`\`\`\n\nNota Hyperliquid: Pine Script gira dentro TradingView e non puo interrogare direttamente API HTTP/WebSocket Hyperliquid. Per trading automatico incolla la Signal API URL di Pinex nel campo Webhook URL dell'alert TradingView.\n\nPinex webhook executor: https://pinex.vercel.app/\n\nFallback attivato: ${reason}`,
     provider: "worker-fallback",
     model: "deterministic-pinescript-template",
     fallbackReason: reason,
     generatedAt: new Date().toISOString()
   };
+}
+
+function inferCoin(prompt) {
+  const match = String(prompt).match(/\b([A-Z][A-Z0-9]{2,12})(?:USDT|USD)?\b/);
+  return match?.[1] || "HYPE";
 }
 
 async function fetchWithTimeout(url, options, timeoutMs) {
