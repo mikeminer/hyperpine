@@ -49,6 +49,12 @@ type TokenGateStatus = {
   buyUrl: string;
   chainId: number;
   chainName: "Base";
+  accessSource: "pappardelle" | "trust-rewards" | "both" | "none";
+  trustRewards: {
+    active: boolean;
+    expiresAt: number | null;
+    membershipUrl: string;
+  };
   unavailable?: boolean;
 };
 
@@ -473,8 +479,21 @@ export default function HyperPineApp() {
             ) : (
               <div className="gate-stack">
                 <div className={`gate-status ${networkAccess ? "ok" : "locked"}`}>
-                  {networkAccess ? "Network tier" : "Free self-worker tier"}
+                  {networkAccess
+                    ? tokenGate?.accessSource === "trust-rewards"
+                      ? "Trust Rewards access"
+                      : tokenGate?.accessSource === "both"
+                        ? "Network + Trust Rewards"
+                        : "Network tier"
+                    : "Free self-worker tier"}
                 </div>
+                {tokenGate?.trustRewards.active ? (
+                  <div className="tier-note">
+                    Benefit #6 attivo{tokenGate.trustRewards.expiresAt
+                      ? ` fino al ${new Date(tokenGate.trustRewards.expiresAt * 1000).toLocaleDateString("it-IT")}`
+                      : ""}.
+                  </div>
+                ) : null}
                 <div className="token-row">
                   <span>Saldo</span>
                   <strong>{tokenGate?.balanceFormatted ?? "0"}</strong>
@@ -485,8 +504,14 @@ export default function HyperPineApp() {
                 </div>
                 {!networkAccess ? (
                   <div className="tier-note">
-                    Sotto soglia puoi usare il worker locale oppure richiedere gratis 1000 PAPPARDELLE dal faucet.
+                    Sotto soglia puoi usare il worker locale, richiedere 1000 PAPPARDELLE o riscattare HyperPine con Trust Rewards.
                   </div>
+                ) : null}
+                {!tokenGate?.trustRewards.active ? (
+                  <a className="buy-link" href={tokenGate?.trustRewards.membershipUrl ?? "https://capital.devfridge.cool/rewards#hyperpine"} rel="noreferrer" target="_blank">
+                    <ShieldCheck size={16} />
+                    <span>Apri Trust Rewards</span>
+                  </a>
                 ) : null}
                 <a
                   className="buy-link"

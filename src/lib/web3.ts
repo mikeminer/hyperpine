@@ -6,6 +6,8 @@ export const PAPPARDELLE_TOKEN_ADDRESS =
 export const PAPPARDELLE_REQUIRED_TOKENS = process.env.PAPPARDELLE_REQUIRED_TOKENS || "1000";
 export const PAPPARDELLE_BUY_URL =
   process.env.NEXT_PUBLIC_PAPPARDELLE_BUY_URL || "https://zora.co/@pappardelle/creator-coin";
+export const TRUST_REWARDS_API_URL =
+  process.env.TRUST_REWARDS_API_URL || "https://capital.devfridge.cool/api/rewards";
 
 const DECIMALS_SELECTOR = "0x313ce567";
 const BALANCE_OF_SELECTOR = "0x70a08231";
@@ -23,6 +25,13 @@ export type TokenGateStatus = {
   buyUrl: string;
   chainId: number;
   chainName: "Base";
+  accessSource: "pappardelle" | "trust-rewards" | "both" | "none";
+  trustRewards: {
+    active: boolean;
+    expiresAt: number | null;
+    rewardId: 6;
+    membershipUrl: string;
+  };
 };
 
 export function normalizeWalletAddress(address: string) {
@@ -85,32 +94,71 @@ function formatTokenAmount(value: bigint, decimals: number) {
   return `${negative ? "-" : ""}${whole.toString()}${fractionText ? `.${fractionText}` : ""}`;
 }
 
+async function getTrustRewardsAccess(address: string) {
+  try {
+    const response = await fetch(`${TRUST_REWARDS_API_URL}/${address}`, {
+      headers: { accept: "application/json" },
+      next: { revalidate: 30 }
+    });
+    if (!response.ok) return { active: false, expiresAt: null };
+    const payload = await response.json() as {
+      access?: Record<string, { active?: boolean; expiresAt?: number | null }>;
+    };
+    const access = payload.access?.["6"];
+    return {
+      active: Boolean(access?.active),
+      expiresAt: typeof access?.expiresAt === "number" ? access.expiresAt : null
+    };
+  } catch {
+    return { active: false, expiresAt: null };
+  }
+}
+
 export async function getPappardelleStatus(address: string): Promise<TokenGateStatus> {
   const normalizedAddress = normalizeWalletAddress(address);
   const tokenAddress = normalizeWalletAddress(PAPPARDELLE_TOKEN_ADDRESS);
 
-  const decimalsResult = await ethCall(tokenAddress, DECIMALS_SELECTOR);
-  const decimals = Number(BigInt(decimalsResult));
-  if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
-    throw new Error("Il token PAPPARDELLE ha decimals non validi.");
-  }
-
-  const balanceResult = await ethCall(tokenAddress, encodeBalanceOf(normalizedAddress));
-  const balanceRaw = BigInt(balanceResult);
-  const requiredRaw = parseTokenAmount(PAPPARDELLE_REQUIRED_TOKENS, decimals);
+  const [baseResult, trustRewards] = await Promise.all([
+    (async () => {
+      const decimalsResult = await ethCall(tokenAddress, DECIMALS_SELECTOR);
+      const decimals = Number(BigInt(decimalsResult));
+      if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+        throw new Error("Il token PAPPARDELLE ha decimals non validi.");
+      }
+      const balanceResult = await ethCall(tokenAddress, encodeBalanceOf(normalizedAddress));
+      const balanceRaw = BigInt(balanceResult);
+      return { decimals, balanceRaw, requiredRaw: parseTokenAmount(PAPPARDELLE_REQUIRED_TOKENS, decimals) };
+    })(),
+    getTrustRewardsAccess(normalizedAddress)
+  ]);
+  const pappardelleAccess = baseResult.balanceRaw >= baseResult.requiredRaw;
+  const accessSource = pappardelleAccess && trustRewards.active
+    ? "both"
+    : pappardelleAccess
+      ? "pappardelle"
+      : trustRewards.active
+        ? "trust-rewards"
+        : "none";
 
   return {
     address: normalizedAddress,
-    hasAccess: balanceRaw >= requiredRaw,
-    balanceRaw: balanceRaw.toString(),
-    balanceFormatted: formatTokenAmount(balanceRaw, decimals),
-    requiredRaw: requiredRaw.toString(),
-    requiredFormatted: formatTokenAmount(requiredRaw, decimals),
-    decimals,
+    hasAccess: pappardelleAccess || trustRewards.active,
+    balanceRaw: baseResult.balanceRaw.toString(),
+    balanceFormatted: formatTokenAmount(baseResult.balanceRaw, baseResult.decimals),
+    requiredRaw: baseResult.requiredRaw.toString(),
+    requiredFormatted: formatTokenAmount(baseResult.requiredRaw, baseResult.decimals),
+    decimals: baseResult.decimals,
     tokenAddress,
     buyUrl: PAPPARDELLE_BUY_URL,
     chainId: BASE_CHAIN_ID,
-    chainName: "Base"
+    chainName: "Base",
+    accessSource,
+    trustRewards: {
+      active: trustRewards.active,
+      expiresAt: trustRewards.expiresAt,
+      rewardId: 6,
+      membershipUrl: "https://capital.devfridge.cool/rewards#hyperpine"
+    }
   };
 }
 
@@ -130,6 +178,13 @@ export function buildUnavailablePappardelleStatus(address: string): TokenGateSta
     buyUrl: PAPPARDELLE_BUY_URL,
     chainId: BASE_CHAIN_ID,
     chainName: "Base",
+    accessSource: "none",
+    trustRewards: {
+      active: false,
+      expiresAt: null,
+      rewardId: 6,
+      membershipUrl: "https://capital.devfridge.cool/rewards#hyperpine"
+    },
     unavailable: true
   };
 }
